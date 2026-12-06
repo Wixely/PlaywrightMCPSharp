@@ -1,14 +1,13 @@
-using System.Collections.Concurrent;
 using System.Text.RegularExpressions;
-using System.Text;
 using System.Text.Json;
 using Microsoft.Playwright;
 using PlaywrightMCPSharp.Server.Configuration;
+using PlaywrightMCPSharp.Server.Engines;
 using PlaywrightMCPSharp.Server.Models;
 
 namespace PlaywrightMCPSharp.Server.Services;
 
-public sealed class BrowserSession : IAsyncDisposable
+public sealed class BrowserSession : IBrowserInstance
 {
     private static readonly Regex RefPattern = new("^(?:ref=)?(?:e\\d+|f\\d+e\\d+)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
@@ -18,8 +17,16 @@ public sealed class BrowserSession : IAsyncDisposable
     /// <summary>How long each individual teardown step may run before it is abandoned.</summary>
     private static readonly TimeSpan DisposeStepTimeout = TimeSpan.FromSeconds(10);
 
+    /// <summary>Reads cookies from a Playwright storage state file ("sameSite": "Lax" and so on).</summary>
+    private static readonly JsonSerializerOptions StorageStateJsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() },
+    };
+
     private readonly PlaywrightMCPSharpOptions _options;
-    private readonly PlaywrightRuntimeService _playwrightRuntimeService;
+    private readonly EngineOptions _engineOptions;
+    private readonly BrowserEngine _engine;
+    private readonly ISessionUserAgentStore _userAgents;
     private readonly ILogger<BrowserSession> _logger;
     private readonly SemaphoreSlim _lock = new(1, 1);
     private readonly List<ConsoleEntry> _consoleEntries = [];
@@ -39,28 +46,37 @@ public sealed class BrowserSession : IAsyncDisposable
     private bool _tracingStarted;
     private EmulationSettings? _emulationOverride;
     private string? _pendingInitialStorageStatePath;
+    private string? _generatedUserAgent;
+    private JsonElement? _clientHints;
+    private bool _routingEnabled;
     private int _activeCommands;
     private volatile bool _disposed;
 
-    public BrowserSession(
-        string sessionId,
-        string instanceName,
-        BrowserInstanceOverrides? overrides,
-        PlaywrightMCPSharpOptions options,
-        PlaywrightRuntimeService playwrightRuntimeService,
-        ILogger<BrowserSession> logger)
+    internal BrowserSession(BrowserInstanceRequest request, BrowserEngine engine, ILogger<BrowserSession> logger)
     {
-        SessionId = sessionId;
-        InstanceName = instanceName;
-        Overrides = overrides ?? new BrowserInstanceOverrides();
-        _options = options;
-        _playwrightRuntimeService = playwrightRuntimeService;
+        SessionId = request.SessionId;
+        InstanceName = request.InstanceName;
+        Overrides = request.Overrides ?? new BrowserInstanceOverrides();
+        _options = request.Options;
+        _engine = engine;
+        _engineOptions = request.Options.Engines.Get(engine.Name);
+        _userAgents = request.UserAgents;
         _logger = logger;
 
-        ArtifactDirectory = Path.GetFullPath(Path.Combine(_options.Session.ArtifactRoot, sessionId, instanceName));
+        if (engine.ChromiumOnly &&
+            Overrides.BrowserType is { } requestedType &&
+            !string.Equals(requestedType, "chromium", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException(
+                $"The {engine.Name} engine only supports chromium, so browserType '{requestedType}' cannot be used. " +
+                $"Use the {BrowserEngineNames.Playwright} engine for firefox or webkit.");
+        }
+
+        ArtifactDirectory = Path.GetFullPath(Path.Combine(_options.Session.ArtifactRoot, SessionId, InstanceName));
         Directory.CreateDirectory(ArtifactDirectory);
-        DownloadsDirectory = Path.GetFullPath(Path.Combine(_options.Browser.DownloadsPath, sessionId, instanceName));
+        DownloadsDirectory = Path.GetFullPath(Path.Combine(_options.Browser.DownloadsPath, SessionId, InstanceName));
         Directory.CreateDirectory(DownloadsDirectory);
+        ProfileDirectory = Path.Combine(ArtifactDirectory, "profile");
         _pendingInitialStorageStatePath = Overrides.InitialStorageStatePath;
     }
 
@@ -68,9 +84,24 @@ public sealed class BrowserSession : IAsyncDisposable
 
     public string InstanceName { get; }
 
+    public string EngineName => _engine.Name;
+
     public BrowserInstanceOverrides Overrides { get; }
 
     public string ArtifactDirectory { get; }
+
+    /// <summary>Temporary browser profile used when the engine runs persistent contexts.</summary>
+    public string ProfileDirectory { get; }
+
+    /// <summary>
+    /// True when this instance runs in a persistent profile rather than an incognito-style
+    /// context. Context resets then relaunch the browser on the same profile, so cookies and
+    /// storage survive them.
+    /// </summary>
+    public bool UsesPersistentContext => _engineOptions.PersistentContext;
+
+    /// <summary>False for Patchright, which turns the console domain off to stay undetected.</summary>
+    public bool CapturesConsole => !_engine.ChromiumOnly;
 
     /// <summary>Directory that Playwright writes this instance's accepted downloads into.</summary>
     public string DownloadsDirectory { get; }
@@ -79,11 +110,22 @@ public sealed class BrowserSession : IAsyncDisposable
 
     public DateTimeOffset LastAccessUtc { get; private set; } = DateTimeOffset.UtcNow;
 
-    public string EffectiveBrowserType => Overrides.BrowserType ?? _options.Browser.BrowserType;
+    public string EffectiveBrowserType => _engine.ChromiumOnly
+        ? "chromium"
+        : (Overrides.BrowserType ?? _options.Browser.BrowserType).ToLowerInvariant();
 
-    public bool EffectiveHeadless => Overrides.Headless ?? _options.Browser.Headless;
+    public bool EffectiveHeadless => Overrides.Headless ?? _engineOptions.Headless ?? _options.Browser.Headless;
 
-    public bool IsStarted => _browser is not null;
+    /// <summary>
+    /// The user agent new contexts are created with: an explicit Browser:UserAgent, else the
+    /// session's generated user agent, else null for the browser's own. Device emulation can
+    /// still override it per context.
+    /// </summary>
+    public string? ConfiguredUserAgent => string.IsNullOrWhiteSpace(_options.Browser.UserAgent)
+        ? _generatedUserAgent
+        : _options.Browser.UserAgent;
+
+    public bool IsStarted => _browser is not null || _context is not null;
 
     public bool HasActiveCommand => Volatile.Read(ref _activeCommands) > 0;
 
@@ -114,14 +156,21 @@ public sealed class BrowserSession : IAsyncDisposable
         }
     }
 
+    Task<T> IBrowserInstance.RunExclusiveAsync<T>(Func<IBrowserInstance, CancellationToken, Task<T>> action, CancellationToken cancellationToken)
+        => RunExclusiveAsync((session, ct) => action(session, ct), cancellationToken);
+
     public object GetInstanceStatus() => new
     {
         instanceName = InstanceName,
         sessionId = SessionId,
+        engine = EngineName,
         browserType = EffectiveBrowserType,
+        channel = GetEffectiveChannel(),
         headless = EffectiveHeadless,
+        persistentContext = UsesPersistentContext,
+        userAgent = ConfiguredUserAgent ?? _userAgents.Get(UserAgentKey),
         started = IsStarted,
-        connected = _browser?.IsConnected ?? false,
+        connected = _browser?.IsConnected ?? _context is not null,
         tabCount = _pages.Count,
         busy = HasActiveCommand,
         createdUtc = CreatedUtc,
@@ -132,22 +181,30 @@ public sealed class BrowserSession : IAsyncDisposable
     public async Task EnsureStartedAsync(CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
-        if (_browser is not null && _context is not null)
+        if (_context is not null)
         {
             return;
         }
 
         var browserType = EffectiveBrowserType;
         if (string.IsNullOrWhiteSpace(GetEffectiveChannel()) &&
-            !_playwrightRuntimeService.IsBrowserInstalled(browserType))
+            !_engine.Runtime.IsBrowserInstalled(browserType))
         {
             throw new InvalidOperationException(
-                $"Playwright browser runtime '{browserType}' is not installed on this machine. " +
-                $"Call the MCP tool 'browser_install_runtime' or run '{_playwrightRuntimeService.GetSuggestedInstallCommand(browserType)}' on the host.");
+                $"The {EngineName} engine's '{browserType}' browser is not installed on this machine. " +
+                $"Call the MCP tool 'browser_install_runtime' with engine '{EngineName}', or run '{_engine.Runtime.GetSuggestedInstallCommand(browserType)}' on the host.");
         }
 
         _playwright ??= await Playwright.CreateAsync();
-        _browser ??= await LaunchBrowserAsync(cancellationToken);
+
+        // The user agent is settled before launch because headless Chromium takes it as a
+        // launch argument (see OverridesClientHints).
+        await EnsureUserAgentAsync();
+        if (!UsesPersistentContext)
+        {
+            _browser ??= await LaunchBrowserAsync(cancellationToken);
+        }
+
         var initialStorageStatePath = _pendingInitialStorageStatePath;
         _pendingInitialStorageStatePath = null;
         await RecreateContextAsync(initialStorageStatePath, cancellationToken);
@@ -216,6 +273,7 @@ public sealed class BrowserSession : IAsyncDisposable
 
         var page = await _context.NewPageAsync();
         RegisterPage(page);
+        await ApplyClientHintsAsync(page);
         return page;
     }
 
@@ -321,8 +379,9 @@ public sealed class BrowserSession : IAsyncDisposable
         await _context.SetExtraHTTPHeadersAsync(headers ?? new Dictionary<string, string>());
     }
 
-    public string AddRoute(RouteMutation mutation)
+    public async Task<string> AddRouteAsync(RouteMutation mutation)
     {
+        await EnableRoutingAsync();
         var routeId = $"route-{_routes.Count + 1}";
         _routes[routeId] = new RouteState
         {
@@ -349,9 +408,14 @@ public sealed class BrowserSession : IAsyncDisposable
         _nextDialogAction = new PendingDialogAction(action, promptText);
     }
 
+    /// <summary>
+    /// Replaces the browser context, applying <paramref name="storageStatePath"/> when given.
+    /// For a persistent profile this relaunches the browser on the same profile, so cookies and
+    /// storage survive unless a storage state is supplied, which starts from a fresh profile.
+    /// </summary>
     public async Task RecreateContextAsync(string? storageStatePath, CancellationToken cancellationToken)
     {
-        if (_browser is null)
+        if (!UsesPersistentContext && _browser is null)
         {
             throw new InvalidOperationException("Browser was not initialized.");
         }
@@ -359,19 +423,73 @@ public sealed class BrowserSession : IAsyncDisposable
         if (_context is not null)
         {
             await _context.CloseAsync();
+            _context = null;
         }
 
         _pages.Clear();
         _pageIds.Clear();
         _currentTabId = null;
         _tracingStarted = false;
+        _routingEnabled = false;
 
-        var contextOptions = BuildContextOptions(storageStatePath);
+        if (UsesPersistentContext)
+        {
+            if (storageStatePath is not null)
+            {
+                DeleteProfileDirectory();
+            }
 
-        _context = await _browser.NewContextAsync(contextOptions);
+            _context = await LaunchPersistentContextAsync();
+            if (storageStatePath is not null)
+            {
+                await ApplyStorageStateAsync(_context, storageStatePath);
+            }
+        }
+        else
+        {
+            _context = await _browser!.NewContextAsync(BuildContextOptions(storageStatePath));
+        }
+
+        // Read before the context's events are hooked, so the probe tab is never tracked.
+        if (_clientHints is null &&
+            OverridesClientHints(_emulationOverride, ResolveDevice(_emulationOverride?.DeviceName ?? _options.Browser.DeviceName)))
+        {
+            _clientHints = await ReadClientHintsAsync(_context);
+        }
+
         HookContextEvents(_context);
+        if (_routes.Count > 0)
+        {
+            await EnableRoutingAsync();
+        }
+
+        // A persistent profile opens with a tab already; adopt it rather than adding another.
+        foreach (var existing in _context.Pages)
+        {
+            RegisterPage(existing);
+            await ApplyClientHintsAsync(existing);
+        }
+
+        if (_pages.Count == 0)
+        {
+            await NewPageAsync(cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// Sends the context's requests through <see cref="HandleRouteAsync"/>. This is only
+    /// switched on once a route rule exists: intercepting every request turns off the browser's
+    /// HTTP cache, which slows browsing and makes the browser look less like a normal one.
+    /// </summary>
+    private async Task EnableRoutingAsync()
+    {
+        if (_routingEnabled || _context is null)
+        {
+            return;
+        }
+
         await _context.RouteAsync("**/*", HandleRouteAsync);
-        await NewPageAsync(cancellationToken);
+        _routingEnabled = true;
     }
 
     /// <summary>
@@ -398,18 +516,12 @@ public sealed class BrowserSession : IAsyncDisposable
             source = emu is null ? "config" : "override",
             deviceName = emu?.DeviceName ?? browser.DeviceName,
             viewport = new { width, height },
-            userAgent = emu?.UserAgent ?? device?.UserAgent ?? browser.UserAgent,
+            nativeViewport = UsesNativeViewport(emu, device),
+            userAgent = emu?.UserAgent ?? device?.UserAgent ?? ConfiguredUserAgent,
             deviceScaleFactor = emu?.DeviceScaleFactor ?? device?.DeviceScaleFactor ?? browser.DeviceScaleFactor,
             isMobile = emu?.IsMobile ?? device?.IsMobile ?? browser.IsMobile,
             hasTouch = emu?.HasTouch ?? device?.HasTouch ?? browser.HasTouch,
         };
-    }
-
-    /// <summary>Lists the Playwright device descriptor names available for emulation.</summary>
-    public async Task<IReadOnlyList<string>> GetDeviceNamesAsync(CancellationToken cancellationToken)
-    {
-        _playwright ??= await Playwright.CreateAsync();
-        return _playwright.Devices.Keys.OrderBy(static name => name, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     public async Task StartTracingAsync(string? title)
@@ -496,6 +608,7 @@ public sealed class BrowserSession : IAsyncDisposable
             await RunTeardownStepAsync("close the browser context", () => _context?.CloseAsync() ?? Task.CompletedTask);
             await RunTeardownStepAsync("close the browser", () => _browser?.CloseAsync() ?? Task.CompletedTask);
             await RunTeardownStepAsync("dispose the Playwright driver", () => Task.Run(() => _playwright?.Dispose()));
+            await RunTeardownStepAsync("delete the temporary browser profile", () => Task.Run(DeleteProfileDirectory));
         }
         catch (Exception ex)
         {
@@ -566,10 +679,166 @@ public sealed class BrowserSession : IAsyncDisposable
     }
 
     private string? GetEffectiveChannel()
-        => Overrides.BrowserType is not null &&
-           !string.Equals(Overrides.BrowserType, _options.Browser.BrowserType, StringComparison.OrdinalIgnoreCase)
-            ? null
-            : _options.Browser.Channel;
+    {
+        if (!string.IsNullOrWhiteSpace(_engineOptions.Channel))
+        {
+            return _engineOptions.Channel;
+        }
+
+        // Browser:Channel names a build of the configured browser type, so it only applies
+        // while this instance runs that same type.
+        return string.Equals(EffectiveBrowserType, _options.Browser.BrowserType, StringComparison.OrdinalIgnoreCase)
+            ? _options.Browser.Channel
+            : null;
+    }
+
+    /// <summary>Key under which the session stores this engine and browser's generated user agent.</summary>
+    private string UserAgentKey => $"{EngineName}:{EffectiveBrowserType}";
+
+    /// <summary>
+    /// Fills <see cref="_generatedUserAgent"/> when the engine generates user agents. The first
+    /// instance in a session generates one from the browser's real version; later instances and
+    /// context resets reuse it, so the session keeps one identity even across browser updates.
+    /// </summary>
+    private async Task EnsureUserAgentAsync()
+    {
+        if (_engineOptions.UserAgentMode != UserAgentMode.Generated ||
+            !string.IsNullOrWhiteSpace(_options.Browser.UserAgent) ||
+            _generatedUserAgent is not null)
+        {
+            return;
+        }
+
+        if (_userAgents.Get(UserAgentKey) is { } existing)
+        {
+            _generatedUserAgent = existing;
+            return;
+        }
+
+        var channel = GetEffectiveChannel();
+        var version = _browser?.Version
+            ?? await _engine.GetBrowserVersionAsync(_playwright!, EffectiveBrowserType, channel);
+        var generated = UserAgentGenerator.Generate(EffectiveBrowserType, version, channel);
+        if (generated is null)
+        {
+            _logger.LogInformation(
+                "No user agent is generated for {BrowserType} (version '{Version}'); instance '{Instance}' keeps the browser's own.",
+                EffectiveBrowserType,
+                version,
+                InstanceName);
+            return;
+        }
+
+        _generatedUserAgent = _userAgents.GetOrAdd(UserAgentKey, () => generated);
+    }
+
+    /// <summary>
+    /// Brings a page's client hints (navigator.userAgentData and the Sec-CH-UA headers) into
+    /// line with the generated user agent. Overriding the user agent string alone leaves headless
+    /// Chromium announcing a "HeadlessChrome" brand there, which contradicts the user agent. The
+    /// hints are read once from the browser itself, so the GREASE brand and versions stay real,
+    /// and only the headless brand is renamed.
+    /// </summary>
+    private async Task ApplyClientHintsAsync(IPage page)
+    {
+        var device = ResolveDevice(_emulationOverride?.DeviceName ?? _options.Browser.DeviceName);
+        if (_clientHints is null || !OverridesClientHints(_emulationOverride, device))
+        {
+            return;
+        }
+
+        // Emulation overrides belong to the DevTools session that set them and are dropped when it
+        // detaches, so the session is left attached; it closes with the page.
+        var session = await page.Context.NewCDPSessionAsync(page);
+        await session.SendAsync("Emulation.setUserAgentOverride", new Dictionary<string, object>
+        {
+            ["userAgent"] = _generatedUserAgent!,
+            ["acceptLanguage"] = _options.Browser.Locale,
+            ["platform"] = _clientHints.Value.GetProperty("navigatorPlatform").GetString() ?? string.Empty,
+            ["userAgentMetadata"] = _clientHints.Value.GetProperty("metadata"),
+        });
+    }
+
+    /// <summary>
+    /// True when the generated user agent goes on headless Chromium, whose client hints need
+    /// rewriting to match it. Chromium honours only one DevTools user agent override per page,
+    /// the first session's, which is Playwright's own, so in this case the user agent is passed
+    /// as a launch argument instead of a context option, leaving the override to
+    /// <see cref="ApplyClientHintsAsync"/>. Device or explicit user agents keep the normal path.
+    /// </summary>
+    private bool OverridesClientHints(EmulationSettings? emu, BrowserNewContextOptions? device)
+        => LaunchesWithGeneratedUserAgent &&
+           emu?.UserAgent is null &&
+           device?.UserAgent is null;
+
+    private bool LaunchesWithGeneratedUserAgent
+        => _generatedUserAgent is not null &&
+           EffectiveHeadless &&
+           string.Equals(EffectiveBrowserType, "chromium", StringComparison.Ordinal) &&
+           string.IsNullOrWhiteSpace(_options.Browser.UserAgent);
+
+    /// <summary>
+    /// Reads the browser's real client hints. They only exist in secure contexts, so a probe
+    /// tab loads an https page that is answered locally; nothing goes over the network.
+    /// </summary>
+    private static async Task<JsonElement?> ReadClientHintsAsync(IBrowserContext context)
+    {
+        var page = await context.NewPageAsync();
+        try
+        {
+            await page.RouteAsync("**/*", route => route.FulfillAsync(new() { Body = "<html></html>", ContentType = "text/html" }));
+            await page.GotoAsync("https://client-hints.invalid/");
+            return await ReadClientHintsAsync(page);
+        }
+        finally
+        {
+            await page.CloseAsync();
+        }
+    }
+
+    private static async Task<JsonElement?> ReadClientHintsAsync(IPage page)
+    {
+        var hints = await page.EvaluateAsync<JsonElement>(
+            """
+            async () => {
+              const data = navigator.userAgentData;
+              if (!data) return null;
+              const high = await data.getHighEntropyValues(['architecture', 'bitness', 'model', 'platformVersion', 'fullVersionList', 'wow64']);
+              const rename = list => (list || []).map(item => ({
+                brand: item.brand === 'HeadlessChrome' ? 'Google Chrome' : item.brand,
+                version: item.version,
+              }));
+              return {
+                navigatorPlatform: navigator.platform,
+                metadata: {
+                  brands: rename(data.brands),
+                  fullVersionList: rename(high.fullVersionList),
+                  platform: data.platform,
+                  platformVersion: high.platformVersion || '',
+                  architecture: high.architecture || '',
+                  model: high.model || '',
+                  mobile: data.mobile,
+                  bitness: high.bitness || '',
+                  wow64: !!high.wow64,
+                },
+              };
+            }
+            """);
+
+        return hints.ValueKind == JsonValueKind.Object ? hints : null;
+    }
+
+    /// <summary>
+    /// True when the page should use the browser window's own size instead of an emulated
+    /// viewport. Only Chromium takes the window size from a launch argument, and any device or
+    /// explicit viewport emulation takes precedence.
+    /// </summary>
+    private bool UsesNativeViewport(EmulationSettings? emu, BrowserNewContextOptions? device)
+        => _engineOptions.NativeViewport &&
+           string.Equals(EffectiveBrowserType, "chromium", StringComparison.Ordinal) &&
+           device is null &&
+           emu?.ViewportWidth is null &&
+           emu?.ViewportHeight is null;
 
     private BrowserNewContextOptions BuildContextOptions(string? storageStatePath)
     {
@@ -586,12 +855,137 @@ public sealed class BrowserSession : IAsyncDisposable
             AcceptDownloads = true,
             RecordVideoDir = null,
             StorageStatePath = storageStatePath,
-            ViewportSize = new ViewportSize { Width = width, Height = height },
-            UserAgent = emu?.UserAgent ?? device?.UserAgent ?? browser.UserAgent,
+            ViewportSize = UsesNativeViewport(emu, device)
+                ? ViewportSize.NoViewport
+                : new ViewportSize { Width = width, Height = height },
+            UserAgent = emu?.UserAgent ?? device?.UserAgent ?? (OverridesClientHints(emu, device) ? null : ConfiguredUserAgent),
             DeviceScaleFactor = emu?.DeviceScaleFactor ?? device?.DeviceScaleFactor ?? browser.DeviceScaleFactor,
             IsMobile = emu?.IsMobile ?? device?.IsMobile ?? browser.IsMobile,
             HasTouch = emu?.HasTouch ?? device?.HasTouch ?? browser.HasTouch,
         };
+    }
+
+    /// <summary>
+    /// Launch arguments shared by both launch paths. With a native viewport the window is
+    /// sized from the configured viewport so the page still gets roughly the expected size.
+    /// </summary>
+    private List<string> BuildLaunchArgs()
+    {
+        var args = new List<string>();
+        if (LaunchesWithGeneratedUserAgent)
+        {
+            args.Add($"--user-agent={_generatedUserAgent}");
+        }
+
+        if (UsesNativeViewport(_emulationOverride, ResolveDevice(_emulationOverride?.DeviceName ?? _options.Browser.DeviceName)))
+        {
+            var (width, height) = ResolveConfigViewport();
+            args.Add($"--window-size={width},{height}");
+        }
+
+        return args;
+    }
+
+    private async Task<IBrowserContext> LaunchPersistentContextAsync()
+    {
+        Directory.CreateDirectory(ProfileDirectory);
+        var context = BuildContextOptions(storageStatePath: null);
+        var launchOptions = new BrowserTypeLaunchPersistentContextOptions
+        {
+            Channel = GetEffectiveChannel(),
+            Headless = EffectiveHeadless,
+            SlowMo = _options.Browser.SlowMoMs,
+            DownloadsPath = DownloadsDirectory,
+            Args = BuildLaunchArgs(),
+            IgnoreHTTPSErrors = context.IgnoreHTTPSErrors,
+            Locale = context.Locale,
+            TimezoneId = context.TimezoneId,
+            AcceptDownloads = context.AcceptDownloads,
+            ViewportSize = context.ViewportSize,
+            UserAgent = context.UserAgent,
+            DeviceScaleFactor = context.DeviceScaleFactor,
+            IsMobile = context.IsMobile,
+            HasTouch = context.HasTouch,
+        };
+
+        var browserType = EffectiveBrowserType switch
+        {
+            "firefox" => _playwright!.Firefox,
+            "webkit" => _playwright!.Webkit,
+            _ => _playwright!.Chromium,
+        };
+
+        return await browserType.LaunchPersistentContextAsync(ProfileDirectory, launchOptions);
+    }
+
+    /// <summary>
+    /// Loads a Playwright storage state file into a persistent context, which cannot take one
+    /// at launch. Cookies are added directly; each origin's localStorage is written from a
+    /// throwaway tab whose requests are answered locally, so nothing is sent to the site.
+    /// </summary>
+    private static async Task ApplyStorageStateAsync(IBrowserContext context, string storageStatePath)
+    {
+        using var document = JsonDocument.Parse(await File.ReadAllTextAsync(storageStatePath));
+        var root = document.RootElement;
+
+        if (root.TryGetProperty("cookies", out var cookiesElement) && cookiesElement.ValueKind == JsonValueKind.Array)
+        {
+            var cookies = cookiesElement.Deserialize<List<Cookie>>(StorageStateJsonOptions) ?? [];
+            if (cookies.Count > 0)
+            {
+                await context.AddCookiesAsync(cookies);
+            }
+        }
+
+        if (!root.TryGetProperty("origins", out var origins) || origins.ValueKind != JsonValueKind.Array)
+        {
+            return;
+        }
+
+        foreach (var origin in origins.EnumerateArray())
+        {
+            if (!origin.TryGetProperty("origin", out var originUrl) ||
+                !origin.TryGetProperty("localStorage", out var items) ||
+                items.ValueKind != JsonValueKind.Array ||
+                items.GetArrayLength() == 0)
+            {
+                continue;
+            }
+
+            var page = await context.NewPageAsync();
+            try
+            {
+                await page.RouteAsync("**/*", route => route.FulfillAsync(new() { Body = "<html></html>", ContentType = "text/html" }));
+                await page.GotoAsync(originUrl.GetString()!);
+                await page.EvaluateAsync(
+                    "items => { for (const item of items) localStorage.setItem(item.name, item.value); }",
+                    JsonSerializer.Deserialize<object>(items.GetRawText()));
+            }
+            finally
+            {
+                await page.CloseAsync();
+            }
+        }
+    }
+
+    private void DeleteProfileDirectory()
+    {
+        // The browser can hold files open for a moment after it exits.
+        for (var attempt = 1; Directory.Exists(ProfileDirectory); attempt++)
+        {
+            try
+            {
+                Directory.Delete(ProfileDirectory, recursive: true);
+            }
+            catch (IOException) when (attempt < 5)
+            {
+                Thread.Sleep(200 * attempt);
+            }
+            catch (UnauthorizedAccessException) when (attempt < 5)
+            {
+                Thread.Sleep(200 * attempt);
+            }
+        }
     }
 
     private BrowserNewContextOptions? ResolveDevice(string? deviceName)
@@ -663,6 +1057,7 @@ public sealed class BrowserSession : IAsyncDisposable
             // shared Playwright temp directory. Downloads are a browser-level setting,
             // so this must be applied here and not on the context options.
             DownloadsPath = DownloadsDirectory,
+            Args = BuildLaunchArgs(),
         };
 
         return EffectiveBrowserType.ToLowerInvariant() switch
@@ -675,9 +1070,21 @@ public sealed class BrowserSession : IAsyncDisposable
 
     private void HookContextEvents(IBrowserContext context)
     {
-        context.Page += (_, page) =>
+        context.Page += async (_, page) =>
         {
             RegisterPage(page);
+
+            // Pages the site opens itself (popups, target=_blank) get the same client hints.
+            // This races the page's first script, which is the best a context event allows.
+            // An exception escaping this async event handler would crash the process.
+            try
+            {
+                await ApplyClientHintsAsync(page);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Could not apply client hints to a new page in instance '{Instance}'.", InstanceName);
+            }
         };
 
         context.Request += (_, request) =>
@@ -876,15 +1283,6 @@ public sealed class BrowserSession : IAsyncDisposable
         public string? AbortErrorCode { get; init; }
     }
 }
-
-/// <summary>
-/// Per-instance launch overrides supplied at browser_instance_create time. Null values
-/// fall back to the server's configured browser defaults.
-/// </summary>
-public sealed record BrowserInstanceOverrides(
-    string? BrowserType = null,
-    bool? Headless = null,
-    string? InitialStorageStatePath = null);
 
 internal static class WildcardMatcher
 {

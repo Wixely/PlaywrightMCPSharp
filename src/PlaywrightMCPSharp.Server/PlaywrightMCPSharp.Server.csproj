@@ -23,9 +23,9 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Engines compile their run-code support against this but resolve it from the host. -->
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Scripting" />
     <PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" />
-    <PackageReference Include="Microsoft.Playwright" />
     <PackageReference Include="ModelContextProtocol.AspNetCore" />
     <PackageReference Include="Serilog.AspNetCore" />
     <PackageReference Include="Serilog.Enrichers.Environment" />
@@ -35,5 +35,61 @@
     <PackageReference Include="Serilog.Sinks.Console" />
     <PackageReference Include="Serilog.Sinks.File" />
   </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\PlaywrightMCPSharp.Abstractions\PlaywrightMCPSharp.Abstractions.csproj" />
+  </ItemGroup>
+
+  <!--
+    Browser engines. The host never references Microsoft.Playwright directly: each engine is
+    built on its own and copied, with its Playwright client and Node driver, into
+    engines\<name>\ next to the host, where BrowserEngineCatalog loads it into a private
+    AssemblyLoadContext. The engines are built without the host's runtime identifier (they are
+    plain class libraries), but PlaywrightPlatform is passed through so a RID-specific publish
+    still gets the matching Node binary.
+  -->
+  <PropertyGroup>
+    <!-- Extra global properties change the project instance, and two instances of one engine
+         would build into the same obj folder at once, so nothing is added without a RID. -->
+    <_BrowserEngineProperties Condition="'$(RuntimeIdentifier)' != ''">PlaywrightPlatform=$(RuntimeIdentifier)</_BrowserEngineProperties>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <BrowserEngineProject Include="..\PlaywrightMCPSharp.Engine.Playwright\PlaywrightMCPSharp.Engine.Playwright.csproj" EngineName="playwright" />
+    <BrowserEngineProject Include="..\PlaywrightMCPSharp.Engine.Patchright\PlaywrightMCPSharp.Engine.Patchright.csproj" EngineName="patchright" />
+    <ProjectReference Include="@(BrowserEngineProject)"
+                      ReferenceOutputAssembly="false"
+                      Private="false"
+                      GlobalPropertiesToRemove="RuntimeIdentifier;SelfContained;PublishSingleFile;PublishTrimmed"
+                      AdditionalProperties="$(_BrowserEngineProperties)" />
+  </ItemGroup>
+
+  <Target Name="CollectBrowserEngines"
+          BeforeTargets="AssignTargetPaths"
+          DependsOnTargets="ResolveProjectReferences"
+          Outputs="%(BrowserEngineProject.Identity)">
+    <PropertyGroup>
+      <_BrowserEngineName>%(BrowserEngineProject.EngineName)</_BrowserEngineName>
+    </PropertyGroup>
+    <MSBuild Projects="%(BrowserEngineProject.Identity)"
+             Targets="GetTargetPath"
+             Properties="Configuration=$(Configuration);$(_BrowserEngineProperties)"
+             RemoveProperties="RuntimeIdentifier;SelfContained;PublishSingleFile;PublishTrimmed">
+      <Output TaskParameter="TargetOutputs" PropertyName="_BrowserEngineTargetPath" />
+    </MSBuild>
+    <PropertyGroup>
+      <_BrowserEngineOutDir>$([System.IO.Path]::GetDirectoryName('$(_BrowserEngineTargetPath)'))\</_BrowserEngineOutDir>
+    </PropertyGroup>
+    <!-- Metadata is qualified so it batches over the engine's files, not the host's None items. -->
+    <ItemGroup>
+      <_BrowserEngineFile Remove="@(_BrowserEngineFile)" />
+      <_BrowserEngineFile Include="$(_BrowserEngineOutDir)**\*" />
+      <None Include="@(_BrowserEngineFile)"
+            Link="engines\$(_BrowserEngineName)\%(_BrowserEngineFile.RecursiveDir)%(_BrowserEngineFile.Filename)%(_BrowserEngineFile.Extension)"
+            CopyToOutputDirectory="PreserveNewest"
+            CopyToPublishDirectory="PreserveNewest"
+            Visible="false" />
+    </ItemGroup>
+  </Target>
 
 </Project>

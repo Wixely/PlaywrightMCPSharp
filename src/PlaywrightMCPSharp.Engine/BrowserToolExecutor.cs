@@ -3,32 +3,40 @@ using Microsoft.Extensions.Options;
 using Microsoft.Playwright;
 using ModelContextProtocol.Server;
 using PlaywrightMCPSharp.Server.Configuration;
+using PlaywrightMCPSharp.Server.Engines;
 using PlaywrightMCPSharp.Server.Models;
 
 namespace PlaywrightMCPSharp.Server.Services;
 
-public sealed class BrowserToolExecutor
+/// <summary>
+/// One engine's implementation of the browser tools. The host routes each call to the engine
+/// that owns the addressed instance, so every instance this executor sees is one of its own.
+/// </summary>
+public sealed class BrowserToolExecutor : IBrowserToolExecutor
 {
     private const string StdioSessionId = "stdio-session";
 
-    private readonly BrowserSessionManager _sessionManager;
+    private readonly IBrowserInstanceRegistry _registry;
     private readonly FileAccessService _fileAccessService;
     private readonly PlaywrightRuntimeService _playwrightRuntimeService;
     private readonly RunCodeService _runCodeService;
     private readonly IOptionsMonitor<PlaywrightMCPSharpOptions> _optionsMonitor;
+    private readonly BrowserEngine _engine;
 
-    public BrowserToolExecutor(
-        BrowserSessionManager sessionManager,
+    internal BrowserToolExecutor(
+        IBrowserInstanceRegistry registry,
         FileAccessService fileAccessService,
         PlaywrightRuntimeService playwrightRuntimeService,
         RunCodeService runCodeService,
-        IOptionsMonitor<PlaywrightMCPSharpOptions> optionsMonitor)
+        IOptionsMonitor<PlaywrightMCPSharpOptions> optionsMonitor,
+        BrowserEngine engine)
     {
-        _sessionManager = sessionManager;
+        _registry = registry;
         _fileAccessService = fileAccessService;
         _playwrightRuntimeService = playwrightRuntimeService;
         _runCodeService = runCodeService;
         _optionsMonitor = optionsMonitor;
+        _engine = engine;
     }
 
     public Task<BrowserCommandResult> NavigateAsync(McpServer server, string url, string? tabId, bool newTab, string? instanceName, CancellationToken cancellationToken)
@@ -285,7 +293,7 @@ public sealed class BrowserToolExecutor
         }, cancellationToken, instanceName);
 
     public Task<BrowserCommandResult> ListViewportPresetsAsync(McpServer server, CancellationToken cancellationToken)
-        => ExecuteAsync(server, "browser_list_viewport_presets", PageCaptureMode.None, async (session, ct) =>
+        => ExecuteWithoutInstanceAsync(server, "browser_list_viewport_presets", async ct =>
         {
             await Task.CompletedTask;
             var presets = ViewportPresets.All
@@ -365,13 +373,15 @@ public sealed class BrowserToolExecutor
             return new BrowserActionPayload(
                 Data: session.GetEffectiveEmulation(),
                 Message: reset ? "Reset emulation to configured defaults." : "Applied device emulation.",
-                Warnings: ["Changing emulation recreates the browser context; open tabs, cookies, and in-memory storage were cleared."]);
+                Warnings: [session.UsesPersistentContext
+                    ? "Changing emulation relaunches the browser on the same profile; open tabs were closed, cookies and storage were kept."
+                    : "Changing emulation recreates the browser context; open tabs, cookies, and in-memory storage were cleared."]);
         }, cancellationToken, instanceName);
 
     public Task<BrowserCommandResult> ListDevicesAsync(McpServer server, CancellationToken cancellationToken)
-        => ExecuteAsync(server, "browser_list_devices", PageCaptureMode.None, async (session, ct) =>
+        => ExecuteWithoutInstanceAsync(server, "browser_list_devices", async ct =>
         {
-            var devices = await session.GetDeviceNamesAsync(ct);
+            var devices = await _engine.GetDeviceNamesAsync();
             return new BrowserActionPayload(
                 Data: new { count = devices.Count, devices },
                 Message: $"Listed {devices.Count} emulation devices.");
@@ -399,7 +409,12 @@ public sealed class BrowserToolExecutor
         => ExecuteAsync(server, "browser_console_messages", PageCaptureMode.None, async (session, ct) =>
         {
             await session.EnsureStartedAsync(ct);
-            return new BrowserActionPayload(Data: new { entries = session.GetConsoleEntries(limit) }, Message: "Collected console messages.");
+            return new BrowserActionPayload(
+                Data: new { entries = session.GetConsoleEntries(limit) },
+                Message: "Collected console messages.",
+                Warnings: session.CapturesConsole
+                    ? null
+                    : [$"The {session.EngineName} engine does not capture console messages, because listening to the console is detectable. Only uncaught page errors are listed. Use a {BrowserEngineNames.Playwright} instance to see console output."]);
         }, cancellationToken, instanceName);
 
     public Task<BrowserCommandResult> NetworkRequestsAsync(McpServer server, int limit, string? instanceName, CancellationToken cancellationToken)
@@ -414,7 +429,13 @@ public sealed class BrowserToolExecutor
         {
             var page = await session.GetPageAsync(tabId, true, ct);
             var result = await page.EvaluateAsync<JsonElement>(expression);
-            return new BrowserActionPayload(Data: JsonSerializer.Deserialize<object>(result.GetRawText()), TabId: GetTabId(session, page), Message: "Evaluated JavaScript.");
+            return new BrowserActionPayload(
+                Data: JsonSerializer.Deserialize<object>(result.GetRawText()),
+                TabId: GetTabId(session, page),
+                Message: "Evaluated JavaScript.",
+                Warnings: _engine.ChromiumOnly
+                    ? [$"The {session.EngineName} engine evaluates in an isolated world: the DOM and storage are shared with the page, but the page's own JavaScript variables are not visible."]
+                    : null);
         }, cancellationToken, instanceName);
 
     public Task<BrowserCommandResult> GetConfigAsync(McpServer server, string? instanceName, CancellationToken cancellationToken)
@@ -443,6 +464,7 @@ public sealed class BrowserToolExecutor
                     options.Browser.Locale,
                     options.Browser.TimezoneId,
                 },
+                instance = session.GetInstanceStatus(),
                 emulation = session.GetEffectiveEmulation(),
                 features = options.Features,
             }, Message: "Loaded effective configuration.");
@@ -461,7 +483,7 @@ public sealed class BrowserToolExecutor
         => ExecuteAsync(server, "browser_route", PageCaptureMode.None, async (session, ct) =>
         {
             await session.EnsureStartedAsync(ct);
-            var routeId = session.AddRoute(mutation);
+            var routeId = await session.AddRouteAsync(mutation);
             return new BrowserActionPayload(Data: new { routeId }, Message: "Added route rule.");
         }, cancellationToken, instanceName);
 
@@ -514,21 +536,16 @@ public sealed class BrowserToolExecutor
         => ExecuteAsync(server, "browser_cookie_delete", PageCaptureMode.None, async (session, ct) =>
         {
             var page = await session.GetPageAsync(null, true, ct);
-            var cookies = await page.Context.CookiesAsync();
-            var survivors = cookies.Where(cookie => !string.Equals(cookie.Name, name, StringComparison.Ordinal)).ToArray();
-            var statePath = session.CreateArtifactPath("cookies-filtered", ".json");
-            await File.WriteAllTextAsync(statePath, JsonSerializer.Serialize(new { cookies = survivors }), ct);
-            await session.RecreateContextAsync(statePath, ct);
-            return new BrowserActionPayload(Data: new { removedName = name }, Message: "Cookie removed by recreating context.");
+            await page.Context.ClearCookiesAsync(new() { Name = name });
+            return new BrowserActionPayload(Data: new { removedName = name }, Message: "Cookie removed.");
         }, cancellationToken, instanceName);
 
     public Task<BrowserCommandResult> CookieClearAsync(McpServer server, string? instanceName, CancellationToken cancellationToken)
         => ExecuteAsync(server, "browser_cookie_clear", PageCaptureMode.None, async (session, ct) =>
         {
-            var emptyState = session.CreateArtifactPath("storage-empty", ".json");
-            await File.WriteAllTextAsync(emptyState, "{\"cookies\":[],\"origins\":[]}", ct);
-            await session.RecreateContextAsync(emptyState, ct);
-            return new BrowserActionPayload(Message: "Cleared cookies by recreating context.");
+            var page = await session.GetPageAsync(null, true, ct);
+            await page.Context.ClearCookiesAsync();
+            return new BrowserActionPayload(Message: "Cleared cookies.");
         }, cancellationToken, instanceName);
 
     public Task<BrowserCommandResult> LocalStorageGetAsync(McpServer server, string? key, string? tabId, string? instanceName, CancellationToken cancellationToken)
@@ -762,8 +779,8 @@ public sealed class BrowserToolExecutor
             return await _runCodeService.ExecuteAsync(session, server, code, fileName, ct);
         }, cancellationToken, instanceName);
 
-    public Task<BrowserCommandResult> RuntimeStatusAsync(McpServer server, string? browser, CancellationToken cancellationToken)
-        => ExecuteAsync(server, "browser_runtime_status", PageCaptureMode.None, async (session, ct) =>
+    public Task<BrowserCommandResult> RuntimeStatusAsync(McpServer server, string? browser, string? engine, CancellationToken cancellationToken)
+        => ExecuteWithoutInstanceAsync(server, "browser_runtime_status", async ct =>
         {
             await Task.CompletedTask;
             return new BrowserActionPayload(
@@ -771,10 +788,9 @@ public sealed class BrowserToolExecutor
                 Message: "Loaded Playwright runtime status.");
         }, cancellationToken);
 
-    public Task<BrowserCommandResult> InstallRuntimeAsync(McpServer server, string? browser, bool withDependencies, CancellationToken cancellationToken)
-        => ExecuteAsync(server, "browser_install_runtime", PageCaptureMode.None, async (session, ct) =>
+    public Task<BrowserCommandResult> InstallRuntimeAsync(McpServer server, string? browser, bool withDependencies, string? engine, CancellationToken cancellationToken)
+        => ExecuteWithoutInstanceAsync(server, "browser_install_runtime", async ct =>
         {
-            await Task.CompletedTask;
             return new BrowserActionPayload(
                 Data: await _playwrightRuntimeService.InstallAsync(browser, withDependencies, ct),
                 Message: "Playwright runtime installation completed.");
@@ -848,84 +864,25 @@ public sealed class BrowserToolExecutor
             return await action(session, page, locator, ct);
         }, cancellationToken, instanceName);
 
-    public async Task<BrowserCommandResult> InstanceCreateAsync(
+    /// <summary>
+    /// Runs a tool that needs this engine but no browser instance, so it neither creates the
+    /// session's default instance nor requires that instance to belong to this engine.
+    /// </summary>
+    private static async Task<BrowserCommandResult> ExecuteWithoutInstanceAsync(
         McpServer server,
-        string instanceName,
-        string? browserType,
-        bool? headless,
-        string? storageStateJson,
+        string tool,
+        Func<CancellationToken, Task<BrowserActionPayload>> action,
         CancellationToken cancellationToken)
     {
-        var sessionId = server.SessionId ?? StdioSessionId;
-        string? storageStatePath = null;
-        if (!string.IsNullOrWhiteSpace(storageStateJson))
-        {
-            using var document = JsonDocument.Parse(storageStateJson);
-            storageStatePath = Path.Combine(Path.GetTempPath(), "PlaywrightMCPSharp", "storage-states", $"{Guid.NewGuid():N}.json");
-            Directory.CreateDirectory(Path.GetDirectoryName(storageStatePath)!);
-            await File.WriteAllTextAsync(storageStatePath, storageStateJson, cancellationToken);
-        }
-
-        var overrides = new BrowserInstanceOverrides(
-            BrowserType: string.IsNullOrWhiteSpace(browserType) ? null : browserType.Trim().ToLowerInvariant(),
-            Headless: headless,
-            InitialStorageStatePath: storageStatePath);
-        var session = await _sessionManager.CreateInstanceAsync(sessionId, instanceName, overrides, cancellationToken);
-
+        var payload = await action(cancellationToken);
         return new BrowserCommandResult
         {
-            Tool = "browser_instance_create",
-            SessionId = sessionId,
-            InstanceName = session.InstanceName,
-            Data = session.GetInstanceStatus(),
-            Message = $"Created browser instance '{session.InstanceName}'. Pass instanceName='{session.InstanceName}' to browser tools to use it.",
-        };
-    }
-
-    public Task<BrowserCommandResult> InstanceListAsync(McpServer server, CancellationToken cancellationToken)
-    {
-        var sessionId = server.SessionId ?? StdioSessionId;
-        var instances = _sessionManager.ListInstances(sessionId).Select(static session => session.GetInstanceStatus()).ToArray();
-        return Task.FromResult(new BrowserCommandResult
-        {
-            Tool = "browser_instance_list",
-            SessionId = sessionId,
-            Data = new { instances },
-            Message = $"Found {instances.Length} browser instance(s) for this MCP session.",
-        });
-    }
-
-    public Task<BrowserCommandResult> InstanceStatusAsync(McpServer server, string instanceName, CancellationToken cancellationToken)
-    {
-        var sessionId = server.SessionId ?? StdioSessionId;
-        var session = _sessionManager.GetInstance(sessionId, instanceName);
-        return Task.FromResult(new BrowserCommandResult
-        {
-            Tool = "browser_instance_status",
-            SessionId = sessionId,
-            InstanceName = session.InstanceName,
-            Data = session.GetInstanceStatus(),
-            Message = $"Browser instance '{session.InstanceName}' status.",
-        });
-    }
-
-    public async Task<BrowserCommandResult> InstanceCloseAsync(McpServer server, string instanceName, CancellationToken cancellationToken)
-    {
-        var sessionId = server.SessionId ?? StdioSessionId;
-        var normalized = BrowserInstanceName.Normalize(instanceName);
-        var closed = await _sessionManager.CloseInstanceAsync(sessionId, normalized);
-        if (!closed)
-        {
-            throw new InvalidOperationException($"Unknown browser instance '{normalized}' for this MCP session.");
-        }
-
-        return new BrowserCommandResult
-        {
-            Tool = "browser_instance_close",
-            SessionId = sessionId,
-            InstanceName = normalized,
-            Data = new { instanceName = normalized, closed = true },
-            Message = $"Closed browser instance '{normalized}'.",
+            Tool = tool,
+            SessionId = server.SessionId ?? StdioSessionId,
+            Message = payload.Message,
+            Data = payload.Data,
+            Artifacts = payload.Artifacts ?? [],
+            Warnings = payload.Warnings ?? [],
         };
     }
 
@@ -938,7 +895,10 @@ public sealed class BrowserToolExecutor
         string? instanceName = null)
     {
         var sessionId = server.SessionId ?? StdioSessionId;
-        var session = await _sessionManager.GetAsync(sessionId, instanceName, cancellationToken);
+        var instance = await _registry.GetAsync(sessionId, instanceName, cancellationToken);
+        var session = instance as BrowserSession
+            ?? throw new InvalidOperationException(
+                $"Browser instance '{instance.InstanceName}' belongs to the {instance.EngineName} engine and cannot be driven by the {_engine.Name} engine.");
 
         return await session.RunExclusiveAsync(async (lockedSession, ct) =>
         {

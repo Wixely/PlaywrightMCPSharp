@@ -1,6 +1,7 @@
 using ModelContextProtocol.Server;
 using Microsoft.Extensions.Options;
 using PlaywrightMCPSharp.Server.Configuration;
+using PlaywrightMCPSharp.Server.Engines;
 using PlaywrightMCPSharp.Server.Hosting;
 using PlaywrightMCPSharp.Server.Services;
 using PlaywrightMCPSharp.Server.Tools;
@@ -90,7 +91,7 @@ static async Task RunHttpAsync(string[] args, PlaywrightMCPSharpTransportMode? t
 
     ConfigureToolCatalog(
         builder.Services
-            .AddMcpServer()
+            .AddMcpServer(options => options.ServerInstructions = BrowserEngineGuidance.BuildServerInstructions(bootstrapOptions))
             .WithHttpTransport(options =>
             {
                 options.Stateless = false;
@@ -101,6 +102,8 @@ static async Task RunHttpAsync(string[] args, PlaywrightMCPSharpTransportMode? t
 
     var app = builder.Build();
 
+    // Load the engines up front so a missing or broken engine fails at startup, not on first use.
+    app.Services.GetRequiredService<BrowserEngineCatalog>();
     var options = app.Services.GetRequiredService<IOptions<PlaywrightMCPSharpOptions>>().Value;
     WriteHttpStartupDiagnostics(options, bindHost, bindPort);
     if (options.Security.Mode == PlaywrightMCPSharpSecurityMode.RemoteNoAuth)
@@ -146,11 +149,12 @@ static async Task RunStdioAsync(string[] args, PlaywrightMCPSharpTransportMode? 
     var stdioOptions = BindOptions(builder.Configuration);
     ConfigureToolCatalog(
         builder.Services
-            .AddMcpServer()
+            .AddMcpServer(options => options.ServerInstructions = BrowserEngineGuidance.BuildServerInstructions(stdioOptions))
             .WithStdioServerTransport(),
         stdioOptions);
 
     var host = builder.Build();
+    host.Services.GetRequiredService<BrowserEngineCatalog>();
     LogStartup(
         ServiceName,
         "stdio",
@@ -213,12 +217,17 @@ static void ConfigureCoreServices(IServiceCollection services)
     // configures both the HTTP and stdio hosts, so switching the host-wide policy to Ignore would
     // also silence the MCP transport's own hosted services, turning a clean crash into a live
     // process with a dead server.
+    services.AddSingleton<FileAccessService>();
+    services.AddSingleton(static serviceProvider => new BrowserEngineCatalog(
+        serviceProvider.GetRequiredService<IOptionsMonitor<PlaywrightMCPSharpOptions>>(),
+        serviceProvider.GetRequiredService<ILoggerFactory>(),
+        serviceProvider.GetRequiredService<FileAccessService>()));
     services.AddSingleton<BrowserSessionManager>();
     services.AddHostedService(static serviceProvider => serviceProvider.GetRequiredService<BrowserSessionManager>());
-    services.AddSingleton<FileAccessService>();
-    services.AddSingleton<PlaywrightRuntimeService>();
-    services.AddSingleton<RunCodeService>();
-    services.AddSingleton<BrowserToolExecutor>();
+    services.AddSingleton(static serviceProvider => BrowserToolRouter.Create(
+        serviceProvider.GetRequiredService<BrowserEngineCatalog>(),
+        serviceProvider.GetRequiredService<BrowserSessionManager>()));
+    services.AddSingleton<BrowserInstanceService>();
 }
 
 static void ConfigureToolCatalog(IMcpServerBuilder builder, PlaywrightMCPSharpOptions options)
@@ -390,6 +399,7 @@ static void WriteHttpStartupDiagnostics(PlaywrightMCPSharpOptions options, strin
         $"Run code enabled: {options.Features.EnableRunCode}",
         $"Unrestricted file access: {options.Features.AllowUnrestrictedFileAccess}",
         $"Browser: {options.Browser.BrowserType}, headless={options.Browser.Headless}, channel={options.Browser.Channel ?? "(default)"}",
+        $"Engines: {string.Join(", ", options.Engines.EnabledEngines)} (default {options.Engines.ResolveDefault() ?? "none"})",
         $"Session idle timeout: {options.Session.IdleTimeout}",
         $"Tool count: {toolNames.Count}");
 }

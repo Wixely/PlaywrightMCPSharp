@@ -9,6 +9,7 @@ The application ships with the Playwright .NET library, but it does not bundle t
 - Hosts a stateful Streamable HTTP MCP endpoint at `http://127.0.0.1:5704/mcp` by default.
 - Can also run as a single-session stdio MCP server for local clients.
 - Launches one isolated Playwright browser session per MCP session.
+- Runs two browser engines side by side: standard Playwright for testing and automation, and [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright) for casual browsing that should look like a genuine user. See [Browser engines](#browser-engines).
 - Exposes `browser_*` tools for navigation, snapshots, forms, storage, routing, tracing, verification, and coordinate-based mouse control.
 - Uses Playwright AI ARIA snapshots so LLMs can work from structured page state instead of pixel screenshots.
 - Supports a C#-based `browser_run_code` tool with access to `page`, `context`, `browser`, `playwright`, `sessionId`, and `ct`.
@@ -29,10 +30,11 @@ dotnet restore
 dotnet build
 ```
 
-2. Install the Playwright browser used by the server:
+2. Install the browsers used by the server. Each [browser engine](#browser-engines) needs its own build; skip the second line if the `patchright` engine is disabled:
 
 ```powershell
-powershell .\src\PlaywrightMCPSharp.Server\bin\Debug\net10.0\playwright.ps1 install chromium
+powershell .\src\PlaywrightMCPSharp.Server\bin\Debug\net10.0\engines\playwright\playwright.ps1 install chromium
+powershell .\src\PlaywrightMCPSharp.Server\bin\Debug\net10.0\engines\patchright\playwright.ps1 install chromium
 ```
 
 3. Run the server over HTTP:
@@ -196,10 +198,54 @@ Clients control resolution and emulation at runtime through these tools:
 
 - `browser_resize` — change the viewport by explicit `width`/`height` or by named `preset` (+ optional `orientation`).
 - `browser_list_viewport_presets` — discover the available desktop/tablet/mobile preset names.
-- `browser_emulate_device` — apply full device emulation (viewport, user agent, scale factor, touch, mobile) from a Playwright `device` name and/or per-field overrides; pass `reset: true` to return to the configured defaults. This recreates the browser context, clearing open tabs, cookies, and in-memory storage.
+- `browser_emulate_device` — apply full device emulation (viewport, user agent, scale factor, touch, mobile) from a Playwright `device` name and/or per-field overrides; pass `reset: true` to return to the configured defaults. This recreates the browser context, clearing open tabs, cookies, and in-memory storage (an instance with a persistent profile keeps its cookies and storage).
 - `browser_list_devices` — discover the Playwright device names accepted by `browser_emulate_device`.
 
 Resolution precedence for every field is **client override → device descriptor → server config default**.
+
+### Browser engines
+
+The server carries two browser engines and can run both at once:
+
+| Engine | Use it for | What it is |
+| --- | --- | --- |
+| `playwright` | Testing and automation | Standard Microsoft.Playwright. Full tooling: console capture, page-world `browser_evaluate`, Chromium, Firefox and WebKit. |
+| `patchright` | Casually browsing the internet | [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright), a patched Playwright that removes the usual automation signals (`navigator.webdriver`, the `Runtime.enable` and console leaks, automation launch flags) so the browser looks like a genuine user's. Chromium only. |
+
+The agent is told the same thing: it is sent as the MCP server instructions and repeated in the `engine` parameter of `browser_instance_create`. The session's default instance uses `Engines:Default`; the agent picks the other engine by creating a named instance with `engine: "patchright"` (or `"playwright"`).
+
+```json
+{
+  "PlaywrightMCPSharp": {
+    "Engines": {
+      "Default": "playwright",
+      "Playwright": { "Enabled": true },
+      "Patchright": {
+        "Enabled": true,
+        "Channel": null,
+        "Headless": null,
+        "PersistentContext": true,
+        "NativeViewport": true,
+        "UserAgentMode": "Generated"
+      }
+    }
+  }
+}
+```
+
+| Setting | Purpose |
+| --- | --- |
+| `Default` | Engine for the default instance and for instances created without `engine`. If it is disabled, the other engine is used. |
+| `<Engine>:Enabled` | Turns the engine on or off. At least one must be enabled. Changes take effect on restart. |
+| `<Engine>:Channel` | Browser channel for this engine, e.g. `chrome` to drive an installed Google Chrome. `null` uses `Browser:Channel`. |
+| `<Engine>:Headless` | Headless override for this engine. `null` uses `Browser:Headless`. A visible window is harder to detect than headless mode. |
+| `<Engine>:PersistentContext` | Run each instance in a real (temporary) browser profile instead of an incognito-style context, which sites can tell apart. The profile is deleted when the instance closes. |
+| `<Engine>:NativeViewport` | Let the browser window define the viewport (sized from the configured viewport) instead of emulating one, which leaves window and viewport out of step. Device emulation still applies a viewport. |
+| `<Engine>:UserAgentMode` | `Browser` keeps the browser's own user agent. `Generated` builds a realistic one from the browser's real version and the host OS (so it agrees with `navigator.platform`), keeps it for the rest of the MCP session, and in headless Chromium also rewrites the client hints so they stop announcing `HeadlessChrome`. `Browser:UserAgent` and device emulation still take precedence. |
+
+How it works: each engine is built from the same source against a different Playwright client and copied, with its own Node driver, into `engines/<name>/` next to the server. The server loads each engine into its own `AssemblyLoadContext`, which is what lets two assemblies named `Microsoft.Playwright` live in one process. Each engine needs its own browser build, so install them separately: `browser_install_runtime` with `engine: "patchright"` (or run `engines/patchright/playwright.ps1 install chromium`).
+
+Differences on `patchright` instances: `browser_console_messages` only reports uncaught page errors (listening to the console is detectable), and `browser_evaluate` runs in an isolated world that shares the DOM and storage with the page but not its JavaScript variables. Both tools say so in their result. Patchright releases follow Playwright's, usually a version or two behind.
 
 ## MCP client connection
 
@@ -304,14 +350,14 @@ If the client supports roots, PlaywrightMCPSharp requests them and restricts fil
 
 Multiple agents multiplexed through one MCP session (or sharing the stdio fallback session) can isolate their browser state with named instances. Each instance owns its own browser process, context, tabs, cookies, storage, routes, logs, and artifact directory, keyed by `(MCP session ID, instance name)`. Instances run concurrently: one instance's command lock never blocks another instance. Names are routing identifiers, not authorization credentials — callers sharing one authenticated MCP connection can address one another's names.
 
-- `browser_instance_create` — explicitly create a named instance (`instanceName`, optional `browserType`, `headless`, `storageState` JSON). Fails if the name exists.
+- `browser_instance_create` — explicitly create a named instance (`instanceName`, optional `engine`, `browserType`, `headless`, `storageState` JSON). Fails if the name exists. See [Browser engines](#browser-engines) for `engine`.
 - `browser_instance_list` — list this session's instances.
 - `browser_instance_status` — engine, headless flag, started/connected, tab count, busy state, timestamps.
 - `browser_instance_close` — dispose one instance without affecting others; waits up to 10 seconds for its in-flight command, then closes regardless.
 
 Every stateful browser tool accepts an optional `instanceName` argument. Omitting it uses the session's `default` instance, which is created on demand, so existing clients are unaffected. Passing a name that was never created fails deterministically.
 
-The five tools that do not take `instanceName` are the ones that do not depend on a browser instance: `browser_list_viewport_presets`, `browser_list_devices`, `browser_runtime_status`, `browser_install_runtime`, and `browser_instance_list` (which is session-scoped by definition).
+The five tools that do not take `instanceName` are the ones that do not depend on a browser instance: `browser_list_viewport_presets`, `browser_list_devices`, `browser_runtime_status`, `browser_install_runtime`, and `browser_instance_list` (which is session-scoped by definition). The two runtime tools take an optional `engine` instead, because each engine has its own browser builds.
 
 Tab identifiers are scoped to one instance. Passing a tab id that is not open in the target instance is an error rather than a silent fallback to the current tab — that applies equally to a handle from another instance and to one closed or invalidated by a context reset. Use `browser_tabs` for the live list.
 

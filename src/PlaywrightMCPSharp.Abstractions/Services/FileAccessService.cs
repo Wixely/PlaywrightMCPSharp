@@ -3,6 +3,7 @@ using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using Microsoft.Extensions.Options;
 using PlaywrightMCPSharp.Server.Configuration;
+using PlaywrightMCPSharp.Server.Engines;
 
 namespace PlaywrightMCPSharp.Server.Services;
 
@@ -16,7 +17,7 @@ public sealed class FileAccessService
     }
 
     public async Task<string> ResolveReadablePathAsync(
-        BrowserSession session,
+        IBrowserInstance session,
         McpServer server,
         string path,
         CancellationToken cancellationToken)
@@ -31,7 +32,7 @@ public sealed class FileAccessService
     }
 
     public async Task<IReadOnlyList<string>> ResolveReadablePathsAsync(
-        BrowserSession session,
+        IBrowserInstance session,
         McpServer server,
         IEnumerable<string> paths,
         CancellationToken cancellationToken)
@@ -46,7 +47,7 @@ public sealed class FileAccessService
     }
 
     public async Task<string> ResolveAllowedPathAsync(
-        BrowserSession session,
+        IBrowserInstance session,
         McpServer server,
         string path,
         CancellationToken cancellationToken)
@@ -68,7 +69,7 @@ public sealed class FileAccessService
     }
 
     private async Task<IReadOnlyList<string>> GetAllowedRootsAsync(
-        BrowserSession session,
+        IBrowserInstance session,
         McpServer server,
         CancellationToken cancellationToken)
     {

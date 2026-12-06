@@ -1,0 +1,35 @@
+<Project>
+
+  <!--
+    Shared build settings for the browser engines. The C# sources in this folder are compiled
+    once per engine, each time against a different Playwright client library, and the host
+    loads every engine into its own AssemblyLoadContext. Only the Playwright client and its
+    driver are private to an engine; everything else resolves from the host.
+  -->
+  <PropertyGroup>
+    <RootNamespace>PlaywrightMCPSharp.Server.Services</RootNamespace>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <!-- A RID-specific host publish asks for one platform's Node driver. Keep that build apart
+       from the default one so the two platforms' drivers never end up in the same folder. -->
+  <PropertyGroup Condition="'$(PlaywrightPlatform)' != ''">
+    <OutputPath>bin\$(Configuration)\$(PlaywrightPlatform)\</OutputPath>
+    <IntermediateOutputPath>obj\$(Configuration)\$(PlaywrightPlatform)\</IntermediateOutputPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)*.cs" />
+    <Using Include="Microsoft.AspNetCore.Http" />
+    <Using Include="Microsoft.Extensions.Logging" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="$(MSBuildThisFileDirectory)..\PlaywrightMCPSharp.Abstractions\PlaywrightMCPSharp.Abstractions.csproj" Private="false" />
+    <!-- Provided at runtime by the host, so it is not copied into the engine folder. -->
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Scripting" ExcludeAssets="runtime" PrivateAssets="all" />
+  </ItemGroup>
+
+</Project>

@@ -1,29 +1,34 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Options;
 using PlaywrightMCPSharp.Server.Configuration;
+using PlaywrightMCPSharp.Server.Engines;
 
 namespace PlaywrightMCPSharp.Server.Services;
 
-public sealed class BrowserSessionManager : BackgroundService
+/// <summary>
+/// Registry of browser instances, keyed by (MCP session, instance name). Instances may belong
+/// to different engines; the registry only sees them through <see cref="IBrowserInstance"/>.
+/// It also holds each MCP session's generated user agents, so they outlive any one instance.
+/// </summary>
+public sealed class BrowserSessionManager : BackgroundService, IBrowserInstanceRegistry
 {
     private static readonly TimeSpan CleanupInterval = TimeSpan.FromSeconds(30);
 
     private readonly ConcurrentDictionary<BrowserInstanceKey, SessionEntry> _sessions = new();
+    private readonly ConcurrentDictionary<string, SessionUserAgentStore> _userAgents = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _createLock = new(1, 1);
     private readonly IOptionsMonitor<PlaywrightMCPSharpOptions> _optionsMonitor;
-    private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger<BrowserSessionManager> _logger;
-    private readonly PlaywrightRuntimeService _playwrightRuntimeService;
+    private readonly BrowserEngineCatalog _engines;
 
     public BrowserSessionManager(
         IOptionsMonitor<PlaywrightMCPSharpOptions> optionsMonitor,
         ILoggerFactory loggerFactory,
-        PlaywrightRuntimeService playwrightRuntimeService)
+        BrowserEngineCatalog engines)
     {
         _optionsMonitor = optionsMonitor;
-        _loggerFactory = loggerFactory;
         _logger = loggerFactory.CreateLogger<BrowserSessionManager>();
-        _playwrightRuntimeService = playwrightRuntimeService;
+        _engines = engines;
     }
 
     /// <summary>
@@ -31,7 +36,7 @@ public sealed class BrowserSessionManager : BackgroundService
     /// the session's 'default' instance, which is created on demand for backward compatibility.
     /// Any other name must have been created explicitly with browser_instance_create.
     /// </summary>
-    public async Task<BrowserSession> GetAsync(string sessionId, string? instanceName, CancellationToken cancellationToken)
+    public async Task<IBrowserInstance> GetAsync(string sessionId, string? instanceName, CancellationToken cancellationToken)
     {
         var normalized = BrowserInstanceName.NormalizeOrDefault(instanceName);
         var isDefault = string.Equals(normalized, BrowserInstanceName.Default, StringComparison.Ordinal);
@@ -59,7 +64,7 @@ public sealed class BrowserSessionManager : BackgroundService
     /// Explicitly and atomically creates a named instance, failing when the name already
     /// exists or a resource cap would be exceeded.
     /// </summary>
-    public async Task<BrowserSession> CreateInstanceAsync(
+    public async Task<IBrowserInstance> CreateInstanceAsync(
         string sessionId,
         string instanceName,
         BrowserInstanceOverrides? overrides,
@@ -74,14 +79,14 @@ public sealed class BrowserSessionManager : BackgroundService
         return await CreateCoreAsync(sessionId, normalized, overrides, failIfExists: true, cancellationToken);
     }
 
-    public IReadOnlyList<BrowserSession> ListInstances(string sessionId)
+    public IReadOnlyList<IBrowserInstance> ListInstances(string sessionId)
         => _sessions
             .Where(pair => string.Equals(pair.Key.SessionId, sessionId, StringComparison.Ordinal) && !pair.Value.IsClaimed)
             .Select(static pair => pair.Value.Session)
             .OrderBy(static session => session.InstanceName, StringComparer.Ordinal)
             .ToArray();
 
-    public BrowserSession GetInstance(string sessionId, string instanceName)
+    public IBrowserInstance GetInstance(string sessionId, string instanceName)
     {
         var normalized = BrowserInstanceName.Normalize(instanceName);
         if (_sessions.TryGetValue(new BrowserInstanceKey(sessionId, normalized), out var entry) && !entry.IsClaimed)
@@ -90,6 +95,27 @@ public sealed class BrowserSessionManager : BackgroundService
         }
 
         throw new InvalidOperationException($"Unknown browser instance '{normalized}' for this MCP session.");
+    }
+
+    /// <summary>
+    /// Engine of an existing instance, or null when the name is invalid or no such instance
+    /// exists. Used to route tool calls; it does not refresh the instance's idle timer.
+    /// </summary>
+    public string? FindEngineName(string sessionId, string? instanceName)
+    {
+        string normalized;
+        try
+        {
+            normalized = BrowserInstanceName.NormalizeOrDefault(instanceName);
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+
+        return _sessions.TryGetValue(new BrowserInstanceKey(sessionId, normalized), out var entry) && !entry.IsClaimed
+            ? entry.Session.EngineName
+            : null;
     }
 
     public async Task<bool> CloseInstanceAsync(string sessionId, string instanceName)
@@ -109,7 +135,7 @@ public sealed class BrowserSessionManager : BackgroundService
         return true;
     }
 
-    private async Task<BrowserSession> CreateCoreAsync(
+    private async Task<IBrowserInstance> CreateCoreAsync(
         string sessionId,
         string normalizedInstanceName,
         BrowserInstanceOverrides? overrides,
@@ -146,13 +172,13 @@ public sealed class BrowserSessionManager : BackgroundService
                     $"The server already has the maximum {options.Session.MaxGlobalInstances} browser instances across all sessions.");
             }
 
-            var created = new BrowserSession(
+            var engine = _engines.Get(overrides?.Engine);
+            var created = engine.CreateInstance(new BrowserInstanceRequest(
                 sessionId,
                 normalizedInstanceName,
                 overrides,
                 options,
-                _playwrightRuntimeService,
-                _loggerFactory.CreateLogger<BrowserSession>());
+                _userAgents.GetOrAdd(sessionId, static _ => new SessionUserAgentStore())));
             _sessions[key] = new SessionEntry(created);
             return created;
         }
@@ -206,6 +232,16 @@ public sealed class BrowserSessionManager : BackgroundService
 
             Remove(pair.Key, pair.Value);
             await DisposeClaimedAsync(pair.Value, "idle timeout");
+        }
+
+        // A session whose instances have all gone has, in practice, ended (the MCP transport
+        // times sessions out on the same idle timeout), so its user agents can go too.
+        foreach (var sessionId in _userAgents.Keys)
+        {
+            if (!_sessions.Keys.Any(key => string.Equals(key.SessionId, sessionId, StringComparison.Ordinal)))
+            {
+                _userAgents.TryRemove(sessionId, out _);
+            }
         }
     }
 
@@ -301,9 +337,9 @@ public sealed class BrowserSessionManager : BackgroundService
         private readonly object _gate = new();
         private bool _claimed;
 
-        public SessionEntry(BrowserSession session) => Session = session;
+        public SessionEntry(IBrowserInstance session) => Session = session;
 
-        public BrowserSession Session { get; }
+        public IBrowserInstance Session { get; }
 
         /// <summary>True once the entry has been claimed for teardown.</summary>
         public bool IsClaimed
@@ -367,4 +403,13 @@ public sealed class BrowserSessionManager : BackgroundService
     }
 
     private readonly record struct BrowserInstanceKey(string SessionId, string InstanceName);
+
+    private sealed class SessionUserAgentStore : ISessionUserAgentStore
+    {
+        private readonly ConcurrentDictionary<string, string> _userAgents = new(StringComparer.Ordinal);
+
+        public string? Get(string key) => _userAgents.TryGetValue(key, out var userAgent) ? userAgent : null;
+
+        public string GetOrAdd(string key, Func<string> factory) => _userAgents.GetOrAdd(key, _ => factory());
+    }
 }

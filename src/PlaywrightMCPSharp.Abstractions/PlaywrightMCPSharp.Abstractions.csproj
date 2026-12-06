@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Types shared between the host and the browser engines. The host loads each engine into
+    its own AssemblyLoadContext, and engines resolve this assembly from the host so that the
+    interfaces and models below have a single identity on both sides of that boundary.
+    Nothing here may reference Microsoft.Playwright.
+  -->
+  <PropertyGroup>
+    <AssemblyName>PlaywrightMCPSharp.Abstractions</AssemblyName>
+    <RootNamespace>PlaywrightMCPSharp.Server</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="ModelContextProtocol" />
+  </ItemGroup>
+
+</Project>

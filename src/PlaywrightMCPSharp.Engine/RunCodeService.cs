@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.CodeAnalysis.CSharp.Scripting;
 using Microsoft.CodeAnalysis.Scripting;
+using Microsoft.CodeAnalysis.Scripting.Hosting;
 using Microsoft.Playwright;
 using ModelContextProtocol.Server;
 using PlaywrightMCPSharp.Server.Models;
@@ -53,7 +54,14 @@ public sealed class RunCodeService
                 typeof(IPage).Assembly,
                 typeof(BrowserScriptGlobals).Assembly);
 
-        var state = await CSharpScript.RunAsync(source, options, globals, typeof(BrowserScriptGlobals), cancellationToken);
+        // The engine and its Playwright client live in the engine's own AssemblyLoadContext.
+        // Roslyn would otherwise load fresh copies of them by path for the script, and the
+        // globals object would then fail to cast to the script's view of its own type.
+        using var loader = new InteractiveAssemblyLoader();
+        loader.RegisterDependency(typeof(IPage).Assembly);
+        loader.RegisterDependency(typeof(BrowserScriptGlobals).Assembly);
+        var script = CSharpScript.Create(source, options, typeof(BrowserScriptGlobals), loader);
+        var state = await script.RunAsync(globals, cancellationToken);
         var result = state.ReturnValue is JsonElement jsonElement
             ? JsonSerializer.Deserialize<object>(jsonElement.GetRawText())
             : state.ReturnValue;
