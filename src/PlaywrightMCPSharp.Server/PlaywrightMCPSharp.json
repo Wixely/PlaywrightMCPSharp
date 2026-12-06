@@ -57,6 +57,25 @@
       "EnableRunCode": true,
       "AllowUnrestrictedFileAccess": false,
       "ClaudeCompatibleToolCatalog": false
+    },
+    "Engines": {
+      "Default": "playwright",
+      "Playwright": {
+        "Enabled": true,
+        "Channel": null,
+        "Headless": null,
+        "PersistentContext": false,
+        "NativeViewport": false,
+        "UserAgentMode": "Browser"
+      },
+      "Patchright": {
+        "Enabled": true,
+        "Channel": null,
+        "Headless": null,
+        "PersistentContext": true,
+        "NativeViewport": true,
+        "UserAgentMode": "Generated"
+      }
     }
   },
   "Serilog": {

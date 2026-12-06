@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Patchright: a patched Playwright that hides the usual automation signals, used for casual
+    browsing. The package keeps the Microsoft.Playwright namespace and assembly name, which is
+    why this engine has to live in its own AssemblyLoadContext next to the standard one.
+  -->
+  <Import Project="..\PlaywrightMCPSharp.Engine\Engine.props" />
+
+  <PropertyGroup>
+    <AssemblyName>PlaywrightMCPSharp.Engine.Patchright</AssemblyName>
+    <DefineConstants>$(DefineConstants);PATCHRIGHT</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Patchright" PrivateAssets="all" />
+  </ItemGroup>
+
+</Project>

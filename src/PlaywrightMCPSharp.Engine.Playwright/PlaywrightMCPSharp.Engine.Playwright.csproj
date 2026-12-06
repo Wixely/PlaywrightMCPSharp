@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Standard Playwright. Used for testing and automation. -->
+  <Import Project="..\PlaywrightMCPSharp.Engine\Engine.props" />
+
+  <PropertyGroup>
+    <AssemblyName>PlaywrightMCPSharp.Engine.Playwright</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Playwright" PrivateAssets="all" />
+  </ItemGroup>
+
+</Project>

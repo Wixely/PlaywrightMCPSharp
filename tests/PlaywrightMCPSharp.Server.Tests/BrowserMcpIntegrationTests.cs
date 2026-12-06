@@ -378,6 +378,104 @@ public sealed class BrowserMcpIntegrationTests : IAsyncLifetime
         Assert.Contains("PlaywrightMCPSharp Demo", GetFirstText(navigateBAgain, GetServerLogs()));
     }
 
+    [Fact]
+    public async Task McpServer_PatchrightInstances_HideAutomation_AndKeepOneUserAgentPerSession()
+    {
+        if (!_integrationEnabled)
+        {
+            return;
+        }
+
+        Assert.NotNull(_client);
+        Assert.NotNull(_site);
+
+        async Task<JsonElement> CallAsync(string tool, Dictionary<string, object?>? arguments = null)
+        {
+            var result = await _client!.CallToolAsync(tool, arguments);
+            using var document = JsonDocument.Parse(GetFirstText(result, GetServerLogs()));
+            return document.RootElement.Clone();
+        }
+
+        // The agent is told which engine is for what.
+        Assert.Contains("casually browsing the internet", _client!.ServerInstructions);
+        Assert.Contains("testing and automation", _client.ServerInstructions);
+
+        // Patchright needs its own Chromium build; install it if this machine lacks it.
+        var runtime = await CallAsync("browser_runtime_status", new() { ["engine"] = "patchright" });
+        Assert.Equal("patchright", runtime.GetProperty("data").GetProperty("engine").GetString());
+        if (runtime.GetProperty("data").GetProperty("needsInstall").GetBoolean())
+        {
+            await CallAsync("browser_install_runtime", new() { ["engine"] = "patchright" });
+        }
+
+        var created = await CallAsync("browser_instance_create", new()
+        {
+            ["instanceName"] = "browsing",
+            ["engine"] = "patchright",
+        });
+        Assert.Equal("patchright", created.GetProperty("data").GetProperty("engine").GetString());
+        Assert.True(created.GetProperty("data").GetProperty("persistentContext").GetBoolean());
+
+        var refused = await _client.CallToolAsync("browser_instance_create", new Dictionary<string, object?>
+        {
+            ["instanceName"] = "browsing-firefox",
+            ["engine"] = "patchright",
+            ["browserType"] = "firefox",
+        });
+        Assert.True(refused.IsError);
+
+        await CallAsync("browser_navigate", new() { ["url"] = _site!.BaseUri.ToString(), ["instanceName"] = "browsing" });
+        var stealthProbe = await CallAsync("browser_evaluate", new()
+        {
+            ["expression"] = "() => ({ webdriver: navigator.webdriver, userAgent: navigator.userAgent, brands: navigator.userAgentData.brands.map(b => b.brand).join('|') })",
+            ["instanceName"] = "browsing",
+        });
+        var stealthData = stealthProbe.GetProperty("data");
+        Assert.False(stealthData.GetProperty("webdriver").GetBoolean());
+        var userAgent = stealthData.GetProperty("userAgent").GetString()!;
+        Assert.DoesNotContain("Headless", userAgent);
+        Assert.Matches(@"Chrome/\d+\.0\.0\.0 Safari/537\.36$", userAgent);
+
+        // The client hints must agree with the user agent, even in headless mode.
+        var brands = stealthData.GetProperty("brands").GetString()!;
+        Assert.DoesNotContain("Headless", brands);
+        Assert.Contains("Chromium", brands);
+
+        // The standard engine, by contrast, announces itself.
+        await CallAsync("browser_navigate", new() { ["url"] = _site.BaseUri.ToString() });
+        var standardProbe = await CallAsync("browser_evaluate", new() { ["expression"] = "() => navigator.webdriver" });
+        Assert.True(standardProbe.GetProperty("data").GetBoolean());
+
+        // A second Patchright instance in the same MCP session presents the same user agent,
+        // and so does the first one after its context is rebuilt.
+        await CallAsync("browser_instance_create", new() { ["instanceName"] = "browsing-2", ["engine"] = "patchright" });
+        await CallAsync("browser_navigate", new() { ["url"] = _site.BaseUri.ToString(), ["instanceName"] = "browsing-2" });
+        var secondUserAgent = await CallAsync("browser_evaluate", new() { ["expression"] = "() => navigator.userAgent", ["instanceName"] = "browsing-2" });
+        Assert.Equal(userAgent, secondUserAgent.GetProperty("data").GetString());
+
+        await CallAsync("browser_emulate_device", new() { ["reset"] = true, ["instanceName"] = "browsing" });
+        await CallAsync("browser_navigate", new() { ["url"] = _site.BaseUri.ToString(), ["instanceName"] = "browsing" });
+        var afterReset = await CallAsync("browser_evaluate", new() { ["expression"] = "() => navigator.userAgent", ["instanceName"] = "browsing" });
+        Assert.Equal(userAgent, afterReset.GetProperty("data").GetString());
+
+        var status = await CallAsync("browser_instance_status", new() { ["instanceName"] = "browsing" });
+        Assert.Equal(userAgent, status.GetProperty("data").GetProperty("userAgent").GetString());
+
+        // Tools that work differently on Patchright say so rather than failing silently.
+        var console = await CallAsync("browser_console_messages", new() { ["limit"] = 50, ["instanceName"] = "browsing" });
+        Assert.Contains(console.GetProperty("warnings").EnumerateArray(), warning => warning.GetString()!.Contains("console"));
+
+        var runCode = await CallAsync("browser_run_code", new()
+        {
+            ["code"] = "return await page.TitleAsync();",
+            ["instanceName"] = "browsing",
+        });
+        Assert.Contains("PlaywrightMCPSharp Demo", runCode.GetProperty("data").GetProperty("result").GetString());
+
+        await CallAsync("browser_instance_close", new() { ["instanceName"] = "browsing" });
+        await CallAsync("browser_instance_close", new() { ["instanceName"] = "browsing-2" });
+    }
+
     private static bool ArePlaywrightBrowsersInstalled()
     {
         var browserRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ms-playwright");

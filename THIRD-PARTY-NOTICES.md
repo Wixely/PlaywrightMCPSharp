@@ -12,6 +12,7 @@ this file is provided for attribution.
 | Microsoft.Extensions.Hosting.WindowsServices | MIT |
 | Microsoft.Playwright | MIT |
 | ModelContextProtocol.AspNetCore | Apache-2.0 |
+| Patchright (patched build of Microsoft.Playwright, by DevEnterpriseSoftware) | Apache-2.0 |
 | Serilog.AspNetCore | Apache-2.0 |
 | Serilog.Enrichers.Environment | Apache-2.0 |
 | Serilog.Enrichers.Process | Apache-2.0 |

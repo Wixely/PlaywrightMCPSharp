@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Options;
+using PlaywrightMCPSharp.Server.Engines;
 
 namespace PlaywrightMCPSharp.Server.Configuration;
 
@@ -34,6 +35,16 @@ public sealed class PlaywrightMCPSharpOptionsValidator : IValidateOptions<Playwr
         if (options.Session.MaxGlobalInstances < options.Session.MaxInstancesPerSession)
         {
             return ValidateOptionsResult.Fail("PlaywrightMCPSharp:Session:MaxGlobalInstances must be at least MaxInstancesPerSession.");
+        }
+
+        if (options.Engines.EnabledEngines.Count == 0)
+        {
+            return ValidateOptionsResult.Fail("At least one of PlaywrightMCPSharp:Engines:Playwright:Enabled and PlaywrightMCPSharp:Engines:Patchright:Enabled must be true.");
+        }
+
+        if (!BrowserEngineNames.All.Contains(options.Engines.Default?.Trim().ToLowerInvariant()))
+        {
+            return ValidateOptionsResult.Fail($"PlaywrightMCPSharp:Engines:Default must be one of: {string.Join(", ", BrowserEngineNames.All)}.");
         }
 
         return ValidateOptionsResult.Success;

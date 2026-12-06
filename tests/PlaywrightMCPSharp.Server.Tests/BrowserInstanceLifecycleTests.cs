@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using PlaywrightMCPSharp.Server.Configuration;
+using PlaywrightMCPSharp.Server.Engines;
 using PlaywrightMCPSharp.Server.Services;
 
 namespace PlaywrightMCPSharp.Server.Tests;
@@ -19,11 +20,15 @@ public sealed class BrowserInstanceLifecycleTests : IDisposable
         _options.Session.MaxInstancesPerSession = 3;
         _options.Session.MaxGlobalInstances = 4;
 
-        var optionsMonitor = new StaticOptionsMonitor(_options);
-        _manager = new BrowserSessionManager(
-            optionsMonitor,
-            NullLoggerFactory.Instance,
-            new PlaywrightRuntimeService(optionsMonitor, NullLogger<PlaywrightRuntimeService>.Instance));
+        _manager = CreateManager(_options);
+    }
+
+    /// <summary>Builds a registry over the real engines copied next to the test assembly.</summary>
+    private static BrowserSessionManager CreateManager(PlaywrightMCPSharpOptions options)
+    {
+        var optionsMonitor = new StaticOptionsMonitor(options);
+        var catalog = new BrowserEngineCatalog(optionsMonitor, NullLoggerFactory.Instance, new FileAccessService(optionsMonitor));
+        return new BrowserSessionManager(optionsMonitor, NullLoggerFactory.Instance, catalog);
     }
 
     public void Dispose()
@@ -233,7 +238,7 @@ public sealed class BrowserInstanceLifecycleTests : IDisposable
             var create = Task.Run(() => _manager.CreateInstanceAsync("session-1", "agent-a", null, CancellationToken.None));
             var close = Task.Run(() => _manager.CloseInstanceAsync("session-1", "agent-a"));
 
-            BrowserSession? created = null;
+            IBrowserInstance? created = null;
             try
             {
                 created = await create;
@@ -256,6 +261,68 @@ public sealed class BrowserInstanceLifecycleTests : IDisposable
             await _manager.CloseInstanceAsync("session-1", "agent-a");
             Assert.Empty(_manager.ListInstances("session-1"));
         }
+    }
+
+    [Fact]
+    public async Task Instances_UseTheDefaultEngine_UnlessAnotherIsRequested()
+    {
+        var defaultInstance = await _manager.GetAsync("session-1", null, CancellationToken.None);
+        var standard = await _manager.CreateInstanceAsync("session-1", "tests", null, CancellationToken.None);
+        var stealth = await _manager.CreateInstanceAsync(
+            "session-1", "browsing", new BrowserInstanceOverrides(Engine: BrowserEngineNames.Patchright), CancellationToken.None);
+
+        Assert.Equal(BrowserEngineNames.Playwright, defaultInstance.EngineName);
+        Assert.Equal(BrowserEngineNames.Playwright, standard.EngineName);
+        Assert.Equal(BrowserEngineNames.Patchright, stealth.EngineName);
+        Assert.Equal(BrowserEngineNames.Patchright, _manager.FindEngineName("session-1", "browsing"));
+        Assert.Equal(BrowserEngineNames.Playwright, _manager.FindEngineName("session-1", null));
+        Assert.Null(_manager.FindEngineName("session-1", "never-created"));
+        Assert.Null(_manager.FindEngineName("session-1", "not a valid name"));
+    }
+
+    [Fact]
+    public async Task Engines_AreLoadedSideBySide_EachWithItsOwnPlaywrightClient()
+    {
+        var standard = await _manager.CreateInstanceAsync("session-1", "tests", null, CancellationToken.None);
+        var stealth = await _manager.CreateInstanceAsync(
+            "session-1", "browsing", new BrowserInstanceOverrides(Engine: BrowserEngineNames.Patchright), CancellationToken.None);
+
+        var standardContext = System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(standard.GetType().Assembly);
+        var stealthContext = System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(stealth.GetType().Assembly);
+        Assert.NotSame(standardContext, stealthContext);
+        Assert.NotSame(System.Runtime.Loader.AssemblyLoadContext.Default, standardContext);
+        Assert.NotEqual(standard.GetType(), stealth.GetType());
+        Assert.DoesNotContain(
+            System.Runtime.Loader.AssemblyLoadContext.Default.Assemblies,
+            assembly => assembly.GetName().Name == "Microsoft.Playwright");
+    }
+
+    [Fact]
+    public async Task PatchrightInstances_RejectBrowsersOtherThanChromium()
+    {
+        var exception = await Assert.ThrowsAsync<ArgumentException>(() => _manager.CreateInstanceAsync(
+            "session-1",
+            "browsing",
+            new BrowserInstanceOverrides(BrowserType: "firefox", Engine: BrowserEngineNames.Patchright),
+            CancellationToken.None));
+        Assert.Contains("chromium", exception.Message);
+        Assert.Empty(_manager.ListInstances("session-1"));
+    }
+
+    [Fact]
+    public async Task DisabledEngine_CannotBeUsed_AndTheOtherEngineBecomesTheDefault()
+    {
+        var options = new PlaywrightMCPSharpOptions();
+        options.Session.ArtifactRoot = _artifactRoot;
+        options.Engines.Playwright.Enabled = false;
+        var manager = CreateManager(options);
+
+        var defaultInstance = await manager.GetAsync("session-1", null, CancellationToken.None);
+        Assert.Equal(BrowserEngineNames.Patchright, defaultInstance.EngineName);
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.CreateInstanceAsync(
+            "session-1", "tests", new BrowserInstanceOverrides(Engine: BrowserEngineNames.Playwright), CancellationToken.None));
+        Assert.Contains("disabled", exception.Message);
     }
 
     private sealed class StaticOptionsMonitor : IOptionsMonitor<PlaywrightMCPSharpOptions>

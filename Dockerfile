@@ -5,6 +5,10 @@ WORKDIR /src
 
 COPY NuGet.config global.json Directory.Build.props Directory.Packages.props PlaywrightMCPSharp.sln ./
 COPY src/PlaywrightMCPSharp.Server/PlaywrightMCPSharp.Server.csproj src/PlaywrightMCPSharp.Server/
+COPY src/PlaywrightMCPSharp.Abstractions/PlaywrightMCPSharp.Abstractions.csproj src/PlaywrightMCPSharp.Abstractions/
+COPY src/PlaywrightMCPSharp.Engine/Engine.props src/PlaywrightMCPSharp.Engine/
+COPY src/PlaywrightMCPSharp.Engine.Playwright/PlaywrightMCPSharp.Engine.Playwright.csproj src/PlaywrightMCPSharp.Engine.Playwright/
+COPY src/PlaywrightMCPSharp.Engine.Patchright/PlaywrightMCPSharp.Engine.Patchright.csproj src/PlaywrightMCPSharp.Engine.Patchright/
 ARG TARGETARCH
 RUN arch="${TARGETARCH:-amd64}"; \
     if [ "$arch" = "amd64" ]; then arch="x64"; fi; \

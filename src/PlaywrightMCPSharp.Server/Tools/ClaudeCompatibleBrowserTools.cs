@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Text.Json;
 using ModelContextProtocol.Server;
+using PlaywrightMCPSharp.Server.Engines;
 using PlaywrightMCPSharp.Server.Models;
 using PlaywrightMCPSharp.Server.Services;
 
@@ -14,9 +15,9 @@ public sealed class ClaudeCompatibleBrowserTools
         WriteIndented = true,
     };
 
-    private readonly BrowserToolExecutor _executor;
+    private readonly IBrowserToolExecutor _executor;
 
-    public ClaudeCompatibleBrowserTools(BrowserToolExecutor executor)
+    public ClaudeCompatibleBrowserTools(IBrowserToolExecutor executor)
     {
         _executor = executor;
     }
@@ -24,12 +25,12 @@ public sealed class ClaudeCompatibleBrowserTools
     [McpServerTool(Name = "browser_runtime_status", ReadOnly = true)]
     [Description("Report whether the configured Playwright browser runtime is installed.")]
     public Task<string> RuntimeStatusAsync(McpServer server, CancellationToken cancellationToken)
-        => SerializeAsync(_executor.RuntimeStatusAsync(server, browser: null, cancellationToken));
+        => SerializeAsync(_executor.RuntimeStatusAsync(server, browser: null, engine: null, cancellationToken));
 
     [McpServerTool(Name = "browser_install_runtime")]
     [Description("Install the configured Playwright browser runtime.")]
     public Task<string> InstallRuntimeAsync(McpServer server, CancellationToken cancellationToken)
-        => SerializeAsync(_executor.InstallRuntimeAsync(server, browser: null, withDependencies: false, cancellationToken));
+        => SerializeAsync(_executor.InstallRuntimeAsync(server, browser: null, withDependencies: false, engine: null, cancellationToken));
 
     [McpServerTool(Name = "browser_get_config", ReadOnly = true)]
     [Description("Return the effective server and browser configuration.")]

@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using ModelContextProtocol.Server;
+using PlaywrightMCPSharp.Server.Engines;
 using PlaywrightMCPSharp.Server.Models;
 using PlaywrightMCPSharp.Server.Services;
 
@@ -8,9 +9,9 @@ namespace PlaywrightMCPSharp.Server.Tools;
 [McpServerToolType]
 public sealed class CoreBrowserTools
 {
-    private readonly BrowserToolExecutor _executor;
+    private readonly IBrowserToolExecutor _executor;
 
-    public CoreBrowserTools(BrowserToolExecutor executor)
+    public CoreBrowserTools(IBrowserToolExecutor executor)
     {
         _executor = executor;
     }

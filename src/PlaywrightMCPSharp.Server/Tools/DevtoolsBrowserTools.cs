@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using ModelContextProtocol.Server;
+using PlaywrightMCPSharp.Server.Engines;
 using PlaywrightMCPSharp.Server.Models;
 using PlaywrightMCPSharp.Server.Services;
 
@@ -8,9 +9,9 @@ namespace PlaywrightMCPSharp.Server.Tools;
 [McpServerToolType]
 public sealed class DevtoolsBrowserTools
 {
-    private readonly BrowserToolExecutor _executor;
+    private readonly IBrowserToolExecutor _executor;
 
-    public DevtoolsBrowserTools(BrowserToolExecutor executor)
+    public DevtoolsBrowserTools(IBrowserToolExecutor executor)
     {
         _executor = executor;
     }
@@ -178,12 +179,13 @@ public sealed class DevtoolsBrowserTools
         => _executor.RunCodeAsync(server, code, fileName, instanceName, cancellationToken);
 
     [McpServerTool(Name = "browser_runtime_status", UseStructuredContent = true, ReadOnly = true)]
-    [Description("Report whether the required Playwright browser runtime is already installed on the host.")]
+    [Description("Report whether the required Playwright browser runtime is already installed on the host. Each engine needs its own browser build.")]
     public Task<BrowserCommandResult> RuntimeStatusAsync(
         McpServer server,
         CancellationToken cancellationToken,
-        [Description("Browser to inspect: configured, chromium, firefox, or webkit.")] string? browser = null)
-        => _executor.RuntimeStatusAsync(server, browser, cancellationToken);
+        [Description("Browser to inspect: configured, chromium, firefox, or webkit.")] string? browser = null,
+        [Description("Engine whose browsers to inspect: playwright or patchright. Defaults to the server's default engine.")] string? engine = null)
+        => _executor.RuntimeStatusAsync(server, browser, engine, cancellationToken);
 
     [McpServerTool(Name = "browser_install_runtime", UseStructuredContent = true)]
     [Description("Install the required Playwright browser runtime on the host machine from this MCP session.")]
@@ -191,6 +193,7 @@ public sealed class DevtoolsBrowserTools
         McpServer server,
         CancellationToken cancellationToken,
         [Description("Browser to install: configured, chromium, firefox, or webkit.")] string? browser = null,
-        [Description("Also install OS-level dependencies when supported by Playwright.")] bool withDependencies = false)
-        => _executor.InstallRuntimeAsync(server, browser, withDependencies, cancellationToken);
+        [Description("Also install OS-level dependencies when supported by Playwright.")] bool withDependencies = false,
+        [Description("Engine to install browsers for: playwright or patchright. Defaults to the server's default engine.")] string? engine = null)
+        => _executor.InstallRuntimeAsync(server, browser, withDependencies, engine, cancellationToken);
 }
